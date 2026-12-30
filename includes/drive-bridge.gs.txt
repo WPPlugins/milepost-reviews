@@ -1,0 +1,138 @@
+/**
+ * Milepost Reviews - Google Drive bridge
+ * ------------------------------------------------------------
+ * Receives video reviews from your WordPress site and saves them
+ * to your own Google Drive folder. Only your site can use it,
+ * because every request must include the secret key below.
+ *
+ * Setup is explained on the plugin's Storage settings tab.
+ */
+
+var FOLDER_ID = '{{FOLDER_ID}}';
+var SECRET    = '{{SECRET}}';
+
+var UPLOAD_URL = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id';
+
+function doGet() {
+  return ContentService.createTextOutput('Milepost Reviews bridge is running.');
+}
+
+function doPost(e) {
+  try {
+    var req = JSON.parse(e.postData.contents);
+    if (req.secret !== SECRET) return json_({ ok: false, error: 'The secret key does not match. Copy the latest script from your plugin settings.' });
+    if (req.action === 'ping')   return json_(ping_());
+    if (req.action === 'init')   return json_(init_(req));
+    if (req.action === 'chunk')  return json_(chunk_(req));
+    if (req.action === 'finish') return json_(finish_(req));
+    return json_({ ok: false, error: 'Unknown request.' });
+  } catch (err) {
+    console.error(err);
+    return json_({ ok: false, error: 'Google Apps Script error: ' + err });
+  }
+}
+
+function ping_() {
+  var folder = DriveApp.getFolderById(FOLDER_ID);
+  return { ok: true, folder: folder.getName() };
+}
+
+function init_(req) {
+  cleanupOld_();
+  var res = UrlFetchApp.fetch(UPLOAD_URL, {
+    method: 'post',
+    contentType: 'application/json; charset=UTF-8',
+    payload: JSON.stringify({
+      name: String(req.name || 'Video review'),
+      parents: [FOLDER_ID],
+      mimeType: String(req.mimeType || 'video/webm'),
+      description: String(req.description || '')
+    }),
+    headers: {
+      Authorization: 'Bearer ' + ScriptApp.getOAuthToken(),
+      'X-Upload-Content-Type': String(req.mimeType || 'video/webm'),
+      'X-Upload-Content-Length': String(req.size)
+    },
+    muteHttpExceptions: true
+  });
+  var h = res.getHeaders();
+  var session = h.Location || h.location;
+  if (res.getResponseCode() !== 200 || !session) {
+    return { ok: false, error: 'Drive could not start the upload (error ' + res.getResponseCode() + '). Make sure the Drive API service is added.' };
+  }
+  var id = Utilities.getUuid();
+  put_(id, { session: session, size: Number(req.size), name: String(req.name || ''), t: Date.now() });
+  return { ok: true, id: id };
+}
+
+function chunk_(req) {
+  var up = get_(req.id);
+  if (!up) return { ok: false, error: 'This upload expired.' };
+  if (up.fileId) return { ok: true, done: true, fileId: up.fileId };
+  var bytes = Utilities.base64Decode(req.data);
+  var start = Number(req.start);
+  var end = start + bytes.length - 1;
+  var res = UrlFetchApp.fetch(up.session, {
+    method: 'put',
+    payload: bytes,
+    contentType: 'application/octet-stream',
+    headers: { 'Content-Range': 'bytes ' + start + '-' + end + '/' + up.size },
+    followRedirects: false,
+    muteHttpExceptions: true
+  });
+  var code = res.getResponseCode();
+  if (code === 308) {
+    var h = res.getHeaders();
+    var range = h.Range || h.range;
+    return { ok: true, next: range ? Number(String(range).split('-')[1]) + 1 : 0 };
+  }
+  if (code === 200 || code === 201) {
+    up.fileId = JSON.parse(res.getContentText()).id;
+    put_(req.id, up);
+    return { ok: true, done: true, fileId: up.fileId };
+  }
+  return { ok: false, error: 'Drive upload error ' + code + '.' };
+}
+
+function finish_(req) {
+  var up = get_(req.id);
+  if (!up || !up.fileId) return { ok: false, error: 'The upload is not finished.' };
+  var file = DriveApp.getFileById(up.fileId);
+  var text = String(req.text || '').replace(/\r/g, '').trim().slice(0, 20000);
+  var textUrl = '';
+  if (text) {
+    var tf = DriveApp.getFolderById(FOLDER_ID).createFile(
+      file.getName().replace(/\.[^.]+$/, '') + ' - Written Review.txt', text, MimeType.PLAIN_TEXT);
+    textUrl = tf.getUrl();
+  }
+  if (req.note) {
+    try { file.setDescription((file.getDescription() || '') + ' ' + String(req.note).slice(0, 500)); } catch (e) {}
+  }
+  del_(req.id);
+  return { ok: true, fileId: up.fileId, url: file.getUrl(), textUrl: textUrl };
+}
+
+function get_(id) {
+  var raw = PropertiesService.getScriptProperties().getProperty('up_' + id);
+  return raw ? JSON.parse(raw) : null;
+}
+function put_(id, up) { PropertiesService.getScriptProperties().setProperty('up_' + id, JSON.stringify(up)); }
+function del_(id) { PropertiesService.getScriptProperties().deleteProperty('up_' + id); }
+function cleanupOld_() {
+  var props = PropertiesService.getScriptProperties();
+  var all = props.getProperties();
+  var cutoff = Date.now() - 7 * 24 * 3600 * 1000;
+  Object.keys(all).forEach(function (k) {
+    if (k.indexOf('up_') !== 0) return;
+    try { if (JSON.parse(all[k]).t < cutoff) props.deleteProperty(k); } catch (e) { props.deleteProperty(k); }
+  });
+}
+
+// Run this once in the editor to approve permissions and test the folder.
+function testSetup() {
+  console.log('Folder found: ' + DriveApp.getFolderById(FOLDER_ID).getName() + '. You are ready to deploy.');
+}
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
